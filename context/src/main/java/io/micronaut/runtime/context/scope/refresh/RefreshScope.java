@@ -56,6 +56,7 @@ public class RefreshScope implements CustomScope<Refreshable>, LifeCycle<Refresh
 
     private final Map<BeanIdentifier, CreatedBean<?>> refreshableBeans = new ConcurrentHashMap<>(10);
     private final ConcurrentMap<Object, ReadWriteLock> locks = new ConcurrentHashMap<>();
+    private final ConcurrentMap<BeanIdentifier, Object> creationMonitors = new ConcurrentHashMap<>();
     private final BeanContext beanContext;
     private volatile boolean stopped;
 
@@ -87,22 +88,25 @@ public class RefreshScope implements CustomScope<Refreshable>, LifeCycle<Refresh
         // Avoid ConcurrentHashMap.computeIfAbsent() here because bean creation
         // may trigger nested getOrCreate() calls for other @Refreshable beans,
         // which would cause an IllegalStateException ("Recursive update") when
-        // two BeanIdentifier keys hash to the same bucket.
-        CreatedBean<T> createdBean = creationContext.create();
-        T bean = createdBean.bean();
-        // Install the lock before publishing the bean so that concurrent readers
-        // via RefreshInterceptor always find a lock entry in getLock().
-        ReadWriteLock newLock = new ReentrantReadWriteLock();
-        locks.putIfAbsent(bean, newLock);
-        created = refreshableBeans.putIfAbsent(id, createdBean);
-        if (created != null) {
-            // Another thread already created this bean; close our duplicate
-            // and remove the lock we installed for the discarded instance.
-            locks.remove(bean, newLock);
-            createdBean.close();
-            return (T) created.bean();
+        // two BeanIdentifier keys hash to the same bucket. One monitor per
+        // identifier serializes the creation of a single bean while holding no
+        // bin of the map, so a nested creation of another bean takes its own
+        // monitor and the callers racing for this one wait for the first target
+        // rather than each building, and then closing, one of their own.
+        Object monitor = creationMonitors.computeIfAbsent(id, identifier -> new Object());
+        synchronized (monitor) {
+            created = refreshableBeans.get(id);
+            if (created != null) {
+                return (T) created.bean();
+            }
+            CreatedBean<T> createdBean = creationContext.create();
+            T bean = createdBean.bean();
+            // Install the lock before publishing the bean so that concurrent readers
+            // via RefreshInterceptor always find a lock entry in getLock().
+            locks.putIfAbsent(bean, new ReentrantReadWriteLock());
+            refreshableBeans.put(id, createdBean);
+            return bean;
         }
-        return bean;
     }
 
     @Override
@@ -116,6 +120,7 @@ public class RefreshScope implements CustomScope<Refreshable>, LifeCycle<Refresh
         stopped = true;
         disposeOfAllBeans();
         locks.clear();
+        creationMonitors.clear();
         return this;
     }
 
